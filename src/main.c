@@ -126,6 +126,8 @@ static struct {
 // CHANGED 2026-07-09 - Caps cache moved to file scope so shutdown can release the held ref - Problem: function-static cached_caps leaked one GstCaps ref at exit
 // Only touched by the GStreamer streaming thread (buffer_probe), plus exit_cleanup after pipeline teardown.
 static GstCaps *cached_caps = NULL;
+// Video frames reach the appsink through glupload ! glcolorconvert ! gldownload
+static bool gl_convert = false;
 static gboolean cached_is_rgba = FALSE;
 static gint cached_width = 0, cached_height = 0;
 
@@ -2596,6 +2598,52 @@ static void apply_scaling_options() {
     }
 }
 
+#define GST_PLAY_FLAG_NATIVE_VIDEO 0x00000040
+
+// With the GL conversion, playbin passes the decoder's own memory (CUDA, GL, DMA-BUF) to the
+// sink instead of downloading it for its software videoconvert
+static gint play_flags(gint flags) {
+    return gl_convert ? flags | GST_PLAY_FLAG_NATIVE_VIDEO : flags;
+}
+
+// CHANGED 2026-12-11 - Convert video frames to RGBA on the GPU - Problem: playbin's videoconvert
+// copied every hardware-decoded frame (nvh264dec) back to system memory and converted it to RGBA
+// on the CPU, about 8 % of a core for 1080p at 24 fps; glcolorconvert does it in a shader and only
+// the RGBA result is read back. GSLAPPER_CPU_CONVERT=1 restores the old path
+static GstElement *make_gl_video_sink(GstElement *app_sink) {
+    const char *cpu = getenv("GSLAPPER_CPU_CONVERT");
+    if (cpu && strcmp(cpu, "0") != 0)
+        return NULL;
+    GstElement *upload = gst_element_factory_make("glupload", NULL);
+    GstElement *convert = gst_element_factory_make("glcolorconvert", NULL);
+    GstElement *download = gst_element_factory_make("gldownload", NULL);
+    if (!upload || !convert || !download) {
+        GstElement *made[] = {upload, convert, download};
+        for (size_t i = 0; i < G_N_ELEMENTS(made); i++)
+            if (made[i])
+                gst_object_unref(made[i]);
+        if (VERBOSE)
+            cflp_info("GL elements unavailable, converting video frames on the CPU");
+        return NULL;
+    }
+    GstElement *bin = gst_bin_new("gl-video-sink");
+    gst_object_ref(app_sink); // kept if linking fails
+    gst_bin_add_many(GST_BIN(bin), upload, convert, download, app_sink, NULL);
+    GstPad *pad = gst_element_get_static_pad(upload, "sink");
+    gboolean linked = gst_element_link_many(upload, convert, download, app_sink, NULL) &&
+                      gst_element_add_pad(bin, gst_ghost_pad_new("sink", pad));
+    gst_object_unref(pad);
+    if (!linked) {
+        cflp_warning("Failed to build the GL video sink, converting video frames on the CPU");
+        gst_bin_remove(GST_BIN(bin), app_sink);
+        gst_object_unref(bin);
+        g_object_force_floating(G_OBJECT(app_sink)); // as gst_element_factory_make returned it
+        return NULL;
+    }
+    gst_object_unref(app_sink);
+    return bin;
+}
+
 static void apply_gst_options() {
     if (VERBOSE)
         cflp_info("Applying GStreamer options: %s", gst_options);
@@ -2603,11 +2651,11 @@ static void apply_gst_options() {
     // Parse gst_options and apply them to the pipeline
     if (strstr(gst_options, "no-audio") != NULL || strstr(gst_options, "mute") != NULL) {
         // Disable audio by setting flags
-        gint flags = 0x00000001; // GST_PLAY_FLAG_VIDEO only
+        gint flags = play_flags(0x00000001); // GST_PLAY_FLAG_VIDEO only
         g_object_set(G_OBJECT(pipeline), "flags", flags, NULL);
     } else {
         // Enable both video and audio
-        gint flags = 0x00000003; // GST_PLAY_FLAG_VIDEO | GST_PLAY_FLAG_AUDIO
+        gint flags = play_flags(0x00000003); // GST_PLAY_FLAG_VIDEO | GST_PLAY_FLAG_AUDIO
         g_object_set(G_OBJECT(pipeline), "flags", flags, NULL);
     }
 
@@ -3234,9 +3282,14 @@ static void init_gst(const struct wl_state *state) {
                      "max-buffers", 1,  // Limit to 1 buffer to prevent accumulation
                      NULL);
         gst_caps_unref(caps);
-        
-        g_object_set(G_OBJECT(pipeline), "video-sink", app_sink, NULL);
-        
+
+        GstElement *gl_sink = make_gl_video_sink(app_sink);
+        gl_convert = gl_sink != NULL;
+        g_object_set(G_OBJECT(pipeline), "video-sink", gl_convert ? gl_sink : app_sink, NULL);
+        g_object_set(G_OBJECT(pipeline), "flags", play_flags(flags), NULL);
+        if (VERBOSE && gl_convert)
+            cflp_info("Converting video frames to RGBA on the GPU");
+
         using_waylandsink = false;  // We'll handle rendering manually
         if (VERBOSE)
             cflp_info("Using appsink for manual texture rendering");
@@ -3269,6 +3322,12 @@ static void init_gst(const struct wl_state *state) {
     // Set up buffer probe to capture video frames from appsink
     GstElement *video_sink = NULL;
     g_object_get(G_OBJECT(pipeline), "video-sink", &video_sink, NULL);
+    if (video_sink && gl_convert) {
+        // The probe reads RGBA frames: it goes on the appsink, behind the GL conversion
+        GstElement *app = gst_bin_get_by_name(GST_BIN(video_sink), "app-sink");
+        gst_object_unref(video_sink);
+        video_sink = app;
+    }
     if (video_sink) {
         // Get the sink pad to add the probe
         GstPad *sink_pad = gst_element_get_static_pad(video_sink, "sink");
